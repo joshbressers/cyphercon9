@@ -13,6 +13,11 @@ import rp2
 import utime
 import random
 import gc
+import sys
+try:
+    import select
+except ImportError:
+    select = None
 
 ##
 #	CHARACTER MAPS
@@ -1454,7 +1459,28 @@ def led_rotate():
     for i in range(6, 1, -1):
         led_set(i, led_get(i - 1))
     led_set(1, temp)
-        
+
+def led_rotate_ccw():
+    empty = True
+    for i in range(1, 7):
+        if led_get(i) == 1:
+            empty = False
+    if empty == True:
+        led_set(1, 1)
+
+    temp = led_get(1)
+    for i in range(1, 6):
+        led_set(i, led_get(i + 1))
+    led_set(6, temp)
+
+def led_all_off():
+    for i in range(0, 7):
+        led_set(i, 0)
+
+def led_all_on():
+    for i in range(0, 7):
+        led_set(i, 1)
+
 def led_get(led_index): # red leds low=on | pico low=off
     global LED0, LED1, LED2, LED3, LED4, LED5, LED6
     if led_index == 0: # pico led
@@ -1715,15 +1741,19 @@ def mode_init(mode_index):
             idle_init()
     elif mode_index == 1:
         mode = 1
+        led_all_off()
         alias_init()
     elif mode_index == 2:
         mode = 2
+        led_all_off()
         inbox_init()
     elif mode_index == 3:
         mode = 3
+        led_all_off()
         compose_1_init()
     elif mode_index == 4:
         mode = 4
+        led_all_off()
         compose_2_init()
 
 ##
@@ -1733,27 +1763,83 @@ def mode_init(mode_index):
 idle_scroll = bytearray(16)
 you_have_got_mail = 0
 
+# idle light show state: 0=blink on, 1=blink off, 2=wait
+idle_light_state = 0
+idle_light_last_ms = 0
+IDLE_LIGHT_BLINK_ON = 200   # ms LEDs stay on during blink
+IDLE_LIGHT_BLINK_OFF = 200  # ms LEDs stay off between blinks
+IDLE_LIGHT_BLINK_COUNT = 3  # number of blinks before wait
+IDLE_LIGHT_WAIT = 20000     # ms to wait after blinks
+idle_light_blinks = 0
+
+def idle_light_show_init():
+    global idle_light_state, idle_light_last_ms, idle_light_blinks
+    idle_light_state = 0
+    idle_light_blinks = 0
+    idle_light_last_ms = utime.ticks_ms()
+    led_all_off()
+
+def idle_light_show():
+    global idle_light_state, idle_light_last_ms, idle_light_blinks
+    now = utime.ticks_ms()
+    if idle_light_state == 0:  # blink on
+        if utime.ticks_diff(now, idle_light_last_ms) >= IDLE_LIGHT_BLINK_OFF:
+            idle_light_last_ms = now
+            led_all_on()
+            idle_light_state = 1
+    elif idle_light_state == 1:  # blink off
+        if utime.ticks_diff(now, idle_light_last_ms) >= IDLE_LIGHT_BLINK_ON:
+            idle_light_last_ms = now
+            led_all_off()
+            idle_light_blinks += 1
+            if idle_light_blinks >= IDLE_LIGHT_BLINK_COUNT:
+                idle_light_blinks = 0
+                idle_light_state = 2
+            else:
+                idle_light_state = 0
+    elif idle_light_state == 2:  # wait
+        if utime.ticks_diff(now, idle_light_last_ms) >= IDLE_LIGHT_WAIT:
+            idle_light_state = 0
+            idle_light_last_ms = now
+
 def idle_init():
     global idle_scroll
     idle_mail_check()
+    idle_light_show_init()
     set_top_text("")
-    set_bottom_text("      Cyphercon9")
-    bottom_blit(22, 0)
-    bottom_blit(23, 1)
-    bottom_blit(24, 2)
-    bottom_blit(25, 3)
-    bottom_blit(26, 4)
-    
+    if custom_idle_top is not None:
+        set_bottom_text(custom_idle_bottom if custom_idle_bottom else "")
+    else:
+        set_bottom_text("      Cyphercon9")
+        bottom_blit(22, 0)
+        bottom_blit(23, 1)
+        bottom_blit(24, 2)
+        bottom_blit(25, 3)
+        bottom_blit(26, 4)
+
 def idle_animate():
-    global idle_scroll, you_have_got_mail
+    global idle_scroll, you_have_got_mail, custom_idle_top, custom_idle_bottom
+    # shift scroll buffer left; arrows injected by tx()/handle() appear at pos 15
+    # and naturally scroll across from right to left
     for i in range(0, 15):
         idle_scroll[i] = idle_scroll[i + 1]
-        top_blit(idle_scroll[i], i)
     idle_scroll[15] = 0
-    top_blit(idle_scroll[15], 15)
+    # render: custom top text with scroll overlay, or plain scroll
+    if custom_idle_top is not None:
+        set_top_text(custom_idle_top)
+        set_bottom_text(custom_idle_bottom if custom_idle_bottom else "")
+        # overlay any non-zero scroll entries (arrows) on top of custom text
+        for i in range(0, 16):
+            if idle_scroll[i] != 0:
+                top_blit(idle_scroll[i], i)
+    else:
+        for i in range(0, 16):
+            top_blit(idle_scroll[i], i)
     menu_blit(random.getrandbits(4), random.getrandbits(4), random.getrandbits(1))
     if you_have_got_mail > 0:
         led_rotate()
+    else:
+        idle_light_show()
 
 def idle_mail_check():
     global you_have_got_mail
@@ -1891,8 +1977,9 @@ def compose_2_cursor_left():
     compose_cpos = temp
 
 def compose_2_cursor_right():
-    global compose_cpos
+    global compose_cpos, compose_text
     if DEBUG == True: print("compose 2 | cursor right")
+    prev_value = compose_text[compose_cpos]
     temp = compose_cpos
     temp = temp + 1
     if temp < 0:
@@ -1900,6 +1987,8 @@ def compose_2_cursor_right():
     if temp > 15:
         temp = 15
     compose_cpos = temp
+    if compose_text[compose_cpos] == 0 and prev_value != 0:
+        compose_text[compose_cpos] = prev_value
 
 ##
 #	inbox app
@@ -2051,6 +2140,180 @@ def increment_queue_count(queue_id, entry_index):
     if DEBUG == True: print("*** increment_queue_count: queue_id " + str(queue_id) + " entry_index " + str(entry_index) + " entry_count now " + str(entry_count))
 
 ##
+#	USB Serial Command Interface
+##
+
+usb_poll = None
+usb_cmd_buf = ""
+custom_idle_top = None
+custom_idle_bottom = None
+inbox_slot_map = []  # maps display number -> real inbox slot index
+
+try:
+    usb_poll = select.poll()
+    usb_poll.register(sys.stdin, select.POLLIN)
+except:
+    usb_poll = None
+
+def usb_cmd_step():
+    global usb_cmd_buf
+    if usb_poll is None:
+        return
+    try:
+        if usb_poll.poll(0):
+            ch = sys.stdin.read(1)
+            if ch is None:
+                return
+            if ch == '\n' or ch == '\r':
+                if usb_cmd_buf:
+                    usb_cmd_parse(usb_cmd_buf.strip())
+                    usb_cmd_buf = ""
+            else:
+                usb_cmd_buf += ch
+    except:
+        pass
+
+def usb_cmd_parse(line):
+    global custom_idle_top, custom_idle_bottom, alias
+    parts = line.split(":", 2)
+    cmd = parts[0].upper()
+
+    if cmd == "BC" and len(parts) >= 2:
+        # Broadcast message: BC:message_text
+        msg = parts[1][:16]
+        body = text_to_array(msg)
+        add_queue_entry(0, 0, 4, 0, serial, body)
+        tx_broadcast(0, serial, alias, body)
+        print("RSP:OK:BC:" + msg)
+
+    elif cmd == "PG" and len(parts) >= 3:
+        # Page message: PG:badge_id:message_text
+        try:
+            target = int(parts[1])
+        except ValueError:
+            print("RSP:ERR:invalid badge id")
+            return
+        msg = parts[2][:16]
+        body = text_to_array(msg)
+        add_queue_entry(0, 0, 3, target, serial, body)
+        print("RSP:OK:PG:" + str(target) + ":" + msg)
+
+    elif cmd == "INBOX":
+        # List inbox: INBOX
+        # Build slot map so DEL can use display numbers
+        inbox_slot_map.clear()
+        count = 0
+        for i in range(0, 32):
+            entry_unread, entry_event_id, entry_from_index, entry_to_index, entry_text = read_inbox_memory(i)
+            if entry_unread == 1 or entry_unread == 2:
+                from_alias = read_alias_memory(entry_from_index)
+                alias_str = ""
+                for b in range(0, 16):
+                    c = from_alias[b]
+                    if c >= 32 and c < 127:
+                        alias_str += chr(c)
+                text_str = ""
+                for b in range(0, 16):
+                    c = entry_text[b]
+                    if c >= 32 and c < 127:
+                        text_str += chr(c)
+                status = "unread" if entry_unread == 1 else "read"
+                etype = "broadcast" if entry_event_id == 4 else "page"
+                print("RSP:MSG:" + str(count) + ":" + status + ":" + etype + ":" + str(entry_from_index) + ":" + alias_str + ":" + text_str)
+                inbox_slot_map.append(i)
+                count += 1
+        print("RSP:OK:INBOX:" + str(count))
+
+    elif cmd == "STATUS":
+        # Badge status: STATUS
+        alias_str = ""
+        for b in range(0, 16):
+            c = alias[b]
+            if c >= 32 and c < 127:
+                alias_str += chr(c)
+        print("RSP:OK:STATUS:" + str(serial) + ":" + str(badge_type) + ":" + alias_str + ":" + str(you_have_got_mail))
+
+    elif cmd == "IDLE" and len(parts) >= 3:
+        # Set custom idle text: IDLE:top_text:bottom_text (centered)
+        top_raw = parts[1][:16].strip()
+        bot_raw = parts[2][:16].strip()
+        top_pad = (16 - len(top_raw)) // 2
+        bot_pad = (16 - len(bot_raw)) // 2
+        custom_idle_top = (" " * top_pad) + top_raw
+        custom_idle_bottom = (" " * bot_pad) + bot_raw
+        if mode == 0:
+            set_top_text(custom_idle_top)
+            set_bottom_text(custom_idle_bottom)
+            menu_clear()
+            flip()
+        print("RSP:OK:IDLE")
+
+    elif cmd == "RESETIDLE":
+        # Reset to normal idle: RESETIDLE
+        custom_idle_top = None
+        custom_idle_bottom = None
+        if mode == 0:
+            idle_init()
+        print("RSP:OK:RESETIDLE")
+
+    elif cmd == "ALIAS" and len(parts) >= 2:
+        # Set alias: ALIAS:new_name
+        new_name = parts[1][:16]
+        alias = text_to_array(new_name)
+        write_alias_memory(serial, alias)
+        print("RSP:OK:ALIAS:" + new_name)
+
+    elif cmd == "ALIAS":
+        # Get alias: ALIAS
+        alias_str = ""
+        for b in range(0, 16):
+            c = alias[b]
+            if c >= 32 and c < 127:
+                alias_str += chr(c)
+        print("RSP:OK:GETALIAS:" + alias_str)
+
+    elif cmd == "MARKREAD":
+        # Mark all inbox messages as read: MARKREAD
+        count = 0
+        for i in range(0, 32):
+            if read_inbox_unread(i) == 1:
+                write_inbox_unread(i, 2)
+                count += 1
+        you_have_got_mail = 0
+        print("RSP:OK:MARKREAD:" + str(count))
+
+    elif cmd == "DEL" and len(parts) >= 2:
+        # Delete message by display number: DEL:number
+        try:
+            display_idx = int(parts[1])
+        except ValueError:
+            print("RSP:ERR:invalid index")
+            return
+        if display_idx < 0 or display_idx >= len(inbox_slot_map):
+            print("RSP:ERR:index out of range (run inbox first)")
+            return
+        slot = inbox_slot_map[display_idx]
+        write_inbox_unread(slot, 0)
+        idle_mail_check()
+        print("RSP:OK:DEL:" + str(display_idx))
+        # relist inbox with renumbered entries
+        usb_cmd_parse("INBOX")
+
+    elif cmd == "HELP":
+        print("RSP:HELP:BC:message - broadcast")
+        print("RSP:HELP:PG:id:message - page badge")
+        print("RSP:HELP:INBOX - list messages")
+        print("RSP:HELP:MARKREAD - mark all read")
+        print("RSP:HELP:DEL:index - delete message")
+        print("RSP:HELP:STATUS - badge info")
+        print("RSP:HELP:IDLE:top:bottom - set display")
+        print("RSP:HELP:RESETIDLE - normal idle")
+        print("RSP:HELP:ALIAS:name - set alias")
+
+    else:
+        print("RSP:ERR:unknown command: " + line)
+
+##
 #	Init
 ##
 
@@ -2090,7 +2353,7 @@ def init():
 #	Main Entry
 ##
 
-DEBUG = True
+DEBUG = False
 
 init()
 
@@ -2099,4 +2362,5 @@ while True:
     ui_handler()
     mode_handler()
     network_step()
+    usb_cmd_step()
     if random.getrandbits(2) == 0: queue_step()
